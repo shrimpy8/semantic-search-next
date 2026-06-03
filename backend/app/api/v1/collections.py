@@ -9,7 +9,7 @@ import logging
 from typing import Protocol, cast
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.deps import (
     CollectionRepo,
@@ -24,6 +24,7 @@ from app.api.schemas import (
     DeletedResponse,
     OperationResult,
 )
+from app.core.auth import require_local_admin
 from app.db.models import Collection
 from app.services.retrieval import VectorStoreService
 
@@ -41,6 +42,7 @@ class _VectorStoreProtocol(Protocol):
     status_code=status.HTTP_201_CREATED,
     summary="Create a collection",
     description="Create a new document collection with the given name and settings.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def create_collection(
     data: CollectionCreate,
@@ -137,6 +139,7 @@ async def get_collection(
     response_model=CollectionResponse,
     summary="Update a collection",
     description="Update collection properties. Only provided fields are updated.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def update_collection(
     collection_id: UUID,
@@ -173,6 +176,7 @@ async def update_collection(
     response_model=DeletedResponse,
     summary="Delete a collection",
     description="Delete a collection and all its documents.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def delete_collection(
     collection_id: UUID,

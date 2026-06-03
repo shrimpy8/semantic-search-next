@@ -9,7 +9,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.api.deps import SettingsRepo
 from app.api.schemas import (
@@ -20,6 +20,7 @@ from app.api.schemas import (
 )
 from app.config import Settings
 from app.config import get_settings as get_app_config
+from app.core.auth import require_local_admin
 from app.core.embeddings import get_available_providers
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ async def get_settings(repo: SettingsRepo) -> SettingsResponse:
     response_model=SettingsResponse,
     summary="Update settings",
     description="Update application settings. Only provided fields are updated.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def update_settings(
     data: SettingsUpdate,
@@ -62,8 +64,37 @@ async def update_settings(
                 detail="Changing embedding_model requires confirm_reindex=true and a full re-index of documents.",
             )
 
-    # confirm_reindex is not stored; remove before update
+    # Guard provider switches from local/free to paid cloud providers.
+    # "ollama" is always local/free; "disabled" means the feature is off.
+    # Switching to openai or anthropic may incur API costs.
+    _LOCAL_OR_FREE_PROVIDERS = {"ollama", "disabled", ""}
+    _CLOUD_PROVIDERS = {"openai", "anthropic", "cohere", "voyage"}
+
+    if not data.confirm_cost_change:
+        current = await repo.get()
+        for field, label in (
+            ("answer_provider", "answer provider"),
+            ("eval_judge_provider", "evaluation provider"),
+        ):
+            new_value = update_data.get(field)
+            if new_value is None:
+                continue
+            old_value = getattr(current, field, "")
+            if (
+                old_value.lower() in _LOCAL_OR_FREE_PROVIDERS
+                and new_value.lower() in _CLOUD_PROVIDERS
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Switching {label} from '{old_value}' to '{new_value}' may incur API costs. "
+                        "Set confirm_cost_change=true to proceed."
+                    ),
+                )
+
+    # confirm_reindex and confirm_cost_change are not stored; remove before update
     update_data.pop("confirm_reindex", None)
+    update_data.pop("confirm_cost_change", None)
 
     if update_data:
         settings = await repo.update_settings(**update_data)
@@ -80,6 +111,7 @@ async def update_settings(
     status_code=status.HTTP_200_OK,
     summary="Reset settings",
     description="Reset all settings to their default values.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def reset_settings(repo: SettingsRepo) -> SettingsResponse:
     """Reset all settings to defaults."""
