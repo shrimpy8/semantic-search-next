@@ -402,40 +402,145 @@ async def search(
     # Calculate latency
     latency_ms = int((time.perf_counter() - start_time) * 1000)
 
-    # Prepare retrieved chunks data for evaluation storage
-    # Store all results (both high and low confidence) for comprehensive evaluation
+    # Prepare analytics data — raw payloads only when explicitly opted in.
+    # By default store metadata counts/scores only to avoid persisting sensitive content.
     all_results = high_confidence_results + low_confidence_results
-    retrieved_chunks_data = [
-        {
-            "chunk_id": r.id,
-            "document_id": str(r.document_id),
-            "document_name": r.document_name,
-            "collection_id": str(r.collection_id),
-            "content": r.content,
-            "page": r.page,
-            "section": r.section,
-            "scores": {
-                "semantic_score": r.scores.semantic_score,
-                "bm25_score": r.scores.bm25_score,
-                "rerank_score": r.scores.rerank_score,
-                "final_score": r.scores.final_score,
-                "relevance_percent": r.scores.relevance_percent,
-            },
-            "chunk_index": r.chunk_index,
-            "total_chunks": r.total_chunks,
-        }
-        for r in all_results
-    ]
+    app_cfg = get_settings()
+    captured_chunks: list[dict] | None = None
+    captured_query: str = request.query  # used only if capture_eval_payloads is True
+
+    if app_cfg.capture_eval_payloads:
+        captured_chunks = [
+            {
+                "chunk_id": r.id,
+                "document_id": str(r.document_id),
+                "document_name": r.document_name,
+                "collection_id": str(r.collection_id),
+                "content": r.content,
+                "page": r.page,
+                "section": r.section,
+                "scores": {
+                    "semantic_score": r.scores.semantic_score,
+                    "bm25_score": r.scores.bm25_score,
+                    "rerank_score": r.scores.rerank_score,
+                    "final_score": r.scores.final_score,
+                    "relevance_percent": r.scores.relevance_percent,
+                },
+                "chunk_index": r.chunk_index,
+                "total_chunks": r.total_chunks,
+            }
+            for r in all_results
+        ]
+    else:
+        # Metadata-only: counts and aggregated scores, no raw text
+        captured_chunks = [
+            {
+                "chunk_id": r.id,
+                "document_id": str(r.document_id),
+                "collection_id": str(r.collection_id),
+                "scores": {
+                    "semantic_score": r.scores.semantic_score,
+                    "bm25_score": r.scores.bm25_score,
+                    "rerank_score": r.scores.rerank_score,
+                    "final_score": r.scores.final_score,
+                    "relevance_percent": r.scores.relevance_percent,
+                },
+                "chunk_index": r.chunk_index,
+                "total_chunks": r.total_chunks,
+            }
+            for r in all_results
+        ]
+
+    # =================================================================
+    # Injection Detection — runs BEFORE answer generation so suspicious
+    # chunks can be excluded from the answer context (SSN-04).
+    # Suspicious chunks remain in raw search results with a warning flag.
+    # =================================================================
+    injection_warning = False
+    injection_details: dict | None = None
+    # Indices (into high_confidence_results) of chunks flagged as suspicious
+    suspicious_high_indices: set[int] = set()
+    INJECTION_THRESHOLD = 0.7
+    # When True, suspicious chunks are excluded from the RAG answer context
+    EXCLUDE_SUSPICIOUS_FROM_ANSWER = True
+
+    if _injection_detector and get_settings().enable_injection_detection:
+        try:
+            details: dict = {}
+
+            # Check query
+            query_scan = _injection_detector.scan_text(request.query)
+            if query_scan.detected and query_scan.score > INJECTION_THRESHOLD:
+                details["query"] = {
+                    "patterns": query_scan.patterns,
+                    "score": round(query_scan.score, 2),
+                }
+
+            # Check high-confidence results (these are what feed the answer context)
+            if high_confidence_results:
+                high_contents = [r.content for r in high_confidence_results if r.content]
+                high_scans = _injection_detector.scan_texts(high_contents)
+                flagged_high = [
+                    {"index": i, "patterns": s.patterns, "score": round(s.score, 2)}
+                    for i, s in enumerate(high_scans)
+                    if s.detected and s.score > INJECTION_THRESHOLD
+                ]
+                if flagged_high:
+                    suspicious_high_indices = {f["index"] for f in flagged_high}
+
+            # Check low-confidence results
+            low_flagged: list[dict] = []
+            if low_confidence_results:
+                low_contents = [r.content for r in low_confidence_results if r.content]
+                if low_contents:
+                    low_scans = _injection_detector.scan_texts(low_contents)
+                    low_flagged = [
+                        {"index": i, "patterns": s.patterns, "score": round(s.score, 2)}
+                        for i, s in enumerate(low_scans)
+                        if s.detected and s.score > INJECTION_THRESHOLD
+                    ]
+
+            if suspicious_high_indices or low_flagged:
+                details["chunks"] = {
+                    "flagged_count": len(suspicious_high_indices) + len(low_flagged),
+                    "total_count": len(high_confidence_results) + len(low_confidence_results),
+                    "flagged": (
+                        [{"index": i, "in_high_confidence": True}
+                         for i in suspicious_high_indices]
+                        + [{"index": f["index"], "in_high_confidence": False,
+                            "patterns": f["patterns"], "score": f["score"]}
+                           for f in low_flagged]
+                    )[:5],
+                }
+
+            if details:
+                injection_warning = True
+                injection_details = details
+
+        except Exception as e:
+            logger.debug(f"Injection detection failed: {e}")
+            # Non-blocking - continue without warning
+
+    # Build safe answer context: exclude suspicious high-confidence chunks
+    safe_high_confidence_for_answer: list[SearchResultSchema] = (
+        [r for i, r in enumerate(high_confidence_results) if i not in suspicious_high_indices]
+        if EXCLUDE_SUSPICIOUS_FROM_ANSWER
+        else high_confidence_results
+    )
+    if suspicious_high_indices and EXCLUDE_SUSPICIOUS_FROM_ANSWER:
+        logger.info(
+            f"[INJECTION] Excluded {len(suspicious_high_indices)} suspicious chunk(s) from answer context"
+        )
 
     # Log search query for analytics with evaluation data
     search_log = SearchQuery(
-        query_text=request.query,
+        query_text=captured_query if app_cfg.capture_eval_payloads else f"[length={len(request.query)}]",
         collection_id=request.collection_id,
         retrieval_method=preset,
         results_count=len(high_confidence_results),
         latency_ms=latency_ms,
         # Evaluation data capture
-        retrieved_chunks=retrieved_chunks_data,
+        retrieved_chunks=captured_chunks,
     )
     db.add(search_log)
 
@@ -443,7 +548,7 @@ async def search(
     answer = None
     answer_verification = None
     answer_model_used = None
-    if request.generate_answer and high_confidence_results:
+    if request.generate_answer and safe_high_confidence_for_answer:
         try:
             # Get answer provider/model from DB settings
             answer_provider = db_settings.answer_provider
@@ -453,7 +558,8 @@ async def search(
             prompt_key = f"qa_{answer_style}"  # qa_concise, qa_balanced, or qa_detailed
 
             # Build context from top results (include adjacent chunks if available)
-            context_docs, source_names = _build_answer_context(high_confidence_results, max_sources=3)
+            # Uses safe_high_confidence_for_answer which excludes suspicious chunks
+            context_docs, source_names = _build_answer_context(safe_high_confidence_for_answer, max_sources=3)
 
             # Initialize QA chain with provider and prompt style from settings
             qa_chain = QAChain(
@@ -515,9 +621,10 @@ async def search(
     # Calculate final latency (includes RAG if generated)
     latency_ms = int((time.perf_counter() - start_time) * 1000)
 
-    # Update search log with generated answer and sources for evaluation
+    # Update search log with generated answer and sources for evaluation.
+    # Raw answer text stored only when capture_eval_payloads is enabled.
     if answer:
-        search_log.generated_answer = answer
+        search_log.generated_answer = answer if app_cfg.capture_eval_payloads else None
         search_log.answer_sources = {
             "sources": [r.document_name for r in high_confidence_results[:3]],
             "verification": {
@@ -537,51 +644,6 @@ async def search(
         f"latency={latency_ms}ms preset={preset} alpha={alpha:.2f} top_k={top_k} reranker={use_reranker} "
         f"rag={'yes' if answer else 'no'}"
     )
-
-    # =================================================================
-    # Injection Detection for Response (M3A - soft warnings only)
-    # Only warn if score > 0.7 (high confidence detection)
-    # =================================================================
-    injection_warning = False
-    injection_details: dict | None = None
-    INJECTION_THRESHOLD = 0.7
-
-    if _injection_detector and get_settings().enable_injection_detection:
-        try:
-            details: dict = {}
-
-            # Check query
-            query_scan = _injection_detector.scan_text(request.query)
-            if query_scan.detected and query_scan.score > INJECTION_THRESHOLD:
-                details["query"] = {
-                    "patterns": query_scan.patterns,
-                    "score": round(query_scan.score, 2),
-                }
-
-            # Check retrieved chunks (combine high + low confidence results)
-            all_results = high_confidence_results + low_confidence_results
-            chunk_contents = [r.content for r in all_results if r.content]
-            if chunk_contents:
-                chunk_scans = _injection_detector.scan_texts(chunk_contents)
-                flagged_chunks = [
-                    {"index": i, "patterns": s.patterns, "score": round(s.score, 2)}
-                    for i, s in enumerate(chunk_scans)
-                    if s.detected and s.score > INJECTION_THRESHOLD
-                ]
-                if flagged_chunks:
-                    details["chunks"] = {
-                        "flagged_count": len(flagged_chunks),
-                        "total_count": len(chunk_contents),
-                        "flagged": flagged_chunks[:5],  # Limit to first 5
-                    }
-
-            if details:
-                injection_warning = True
-                injection_details = details
-
-        except Exception as e:
-            logger.debug(f"Injection detection for response failed: {e}")
-            # Non-blocking - continue without warning
 
     # =================================================================
     # Trust Warning for AI Answer (M4)

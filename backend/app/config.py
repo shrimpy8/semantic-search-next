@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     enable_input_sanitization: bool = True
     # Minimum pattern weight to trigger sanitization stripping (0.0-1.0)
     sanitization_threshold: float = 0.8
+    # Set to True to store raw query text, chunk content, and generated answers in
+    # SearchQuery analytics rows (for LLM-as-Judge evaluation). Defaults to False to
+    # avoid persisting potentially sensitive user data beyond metadata counts.
+    capture_eval_payloads: bool = False
 
     @field_validator("sanitization_threshold")
     @classmethod

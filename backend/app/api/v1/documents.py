@@ -13,6 +13,7 @@ from uuid import UUID
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     HTTPException,
     Request,
@@ -37,6 +38,7 @@ from app.api.schemas import (
     DocumentListResponse,
     DocumentResponse,
 )
+from app.core.auth import require_local_admin
 from app.db.models import Document
 from app.services.retrieval import HybridSearchServiceDep, VectorStoreService
 
@@ -71,6 +73,46 @@ def validate_file(file: UploadFile) -> str:
             detail=f"File type '{ext}' not allowed. Allowed: {', '.join(ALLOWED_EXTENSIONS)}",
         )
     return ext
+
+
+def validate_file_content(file_path: str, extension: str) -> None:
+    """
+    Validate file content matches the declared extension using magic-byte checks.
+
+    - PDF: must start with %PDF-
+    - TXT / MD: must be valid UTF-8 in the first 1024 bytes
+
+    Raises:
+        HTTPException 400: When content does not match the declared type.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(8)
+
+        if extension == ".pdf":
+            if not header.startswith(b"%PDF-"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="File content does not match declared type: not a valid PDF",
+                )
+        elif extension in (".txt", ".md"):
+            # Read a sample to verify UTF-8 decodability
+            try:
+                with open(file_path, encoding="utf-8", errors="strict") as f:
+                    f.read(1024)
+            except UnicodeDecodeError:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="File content does not match declared type: not valid UTF-8 text",
+                )
+    except HTTPException:
+        raise
+    except OSError as e:
+        logger.warning(f"Could not read file for content validation: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not read file for validation",
+        )
 
 
 def _build_chunks(
@@ -116,7 +158,7 @@ def _build_chunks(
 
 
 async def process_and_index_document(
-    content: bytes,
+    temp_path: str,
     filename: str,
     extension: str,
     collection_id: UUID,
@@ -129,19 +171,15 @@ async def process_and_index_document(
     chunk_overlap: int,
 ) -> int:
     """
-    Process document content and index into ChromaDB.
+    Process a document from an existing temp file path and index into ChromaDB.
+
+    Accepts the path of the already-streamed temp file to avoid reading the
+    entire file into memory a second time.
 
     Returns the number of chunks created.
     """
-    temp_path = None
-
     try:
-        # Write content to temp file
-        with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as tmp:
-            tmp.write(content)
-            temp_path = tmp.name
-
-        # Load document based on type
+        # Load document based on type using the existing temp file path directly
         if extension == ".pdf":
             pages = PyPDFLoader(temp_path).load()
             page_count = len(pages)
@@ -193,11 +231,6 @@ async def process_and_index_document(
         logger.exception(f"Failed to process document {document_id}")
         await document_repo.update_status(document_id, status="error", error_message=str(e))
         raise
-
-    finally:
-        # Cleanup temp file
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 async def stream_upload_to_temp(
@@ -266,6 +299,7 @@ async def stream_upload_to_temp(
     status_code=status.HTTP_201_CREATED,
     summary="Upload a document",
     description="Upload a document to a collection for processing.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def upload_document(
     collection_id: UUID,
@@ -311,9 +345,8 @@ async def upload_document(
                 detail="This file has already been uploaded to this collection",
             )
 
-        # Read content from temp file for processing
-        with open(temp_path, "rb") as f:
-            content = f.read()
+        # Validate file content matches declared type (magic-byte check)
+        validate_file_content(temp_path, extension)
 
         # Create document record
         document = Document(
@@ -327,10 +360,10 @@ async def upload_document(
 
         logger.info(f"Uploaded document: {document.id} ({document.filename})")
 
-        # Process and index document into ChromaDB
+        # Process and index document into ChromaDB using the existing temp file path
         try:
             chunk_count = await process_and_index_document(
-                content=content,
+                temp_path=temp_path,
                 filename=file.filename or "unknown",
                 extension=extension,
                 collection_id=collection_id,
@@ -472,6 +505,7 @@ async def get_document_content(
     response_model=DeletedResponse,
     summary="Delete a document",
     description="Delete a document and its chunks from the vector store.",
+    dependencies=[Depends(require_local_admin)],
 )
 async def delete_document(
     document_id: UUID,

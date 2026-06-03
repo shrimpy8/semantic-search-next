@@ -660,6 +660,10 @@ class SettingsUpdate(BaseModel):
         default=None,
         description="Confirm reindex when changing embedding model"
     )
+    confirm_cost_change: bool | None = Field(
+        default=None,
+        description="Confirm when switching answer/eval provider from local/disabled to a paid cloud provider"
+    )
 
 
 class SetupValidationItem(BaseModel):
