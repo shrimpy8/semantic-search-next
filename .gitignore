@@ -73,7 +73,6 @@ uploads/
 
 # Claude Code
 .claude/
-CLAUDE.md
 
 # Local-only details
 additional_details_donot_commit/
